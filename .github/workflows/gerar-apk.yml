@@ -23,19 +23,16 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Configurar Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Preparar e Compilar APK Instalável
         run: |
           npm install --legacy-peer-deps
           CI=1 npx expo prebuild --platform android --clean
           cd android
           chmod +x gradlew
-          ./gradlew assembleRelease
+          ./gradlew assembleRelease --no-daemon
 
       - name: Disponibilizar arquivo APK para download
         uses: actions/upload-artifact@v4
         with:
           name: IPTV-BR-Manager-Android-APK
-          path: "**/android/app/build/outputs/apk/release/*.apk"
+          path: android/app/build/outputs/apk/release/*.apk
