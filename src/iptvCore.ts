@@ -36,7 +36,7 @@ export const SOURCES: Record<string, string> = {
 export const EPG_BR_URL = 'https://epgshare01.online/epgshare01/epg_ripper_BR1.xml.gz';
 export const MAX_LIST_BYTES = 25 * 1024 * 1024;
 export const TEST_TIMEOUT_MS = 6500;
-export const TEST_WORKERS = 14;
+export const TEST_WORKERS = 6;
 export const TEST_MAX_PER_HOST = 2;
 
 const ATTR_RE = /([a-zA-Z0-9_-]+)="([^"]*)"/g;
@@ -250,23 +250,26 @@ async function fetchStreamProbe(
   headers: Record<string, string>,
   timeoutMs: number,
   parentSignal?: AbortSignal
-): Promise<{ headText: string; contentType: string; finalUrl: string; status: number }> {
+): Promise<{ headText: string; contentType: string; finalUrl: string; status: number; responseMs: number }> {
   const ctrl = new AbortController();
   const onParentAbort = () => ctrl.abort();
   parentSignal?.addEventListener('abort', onParentAbort);
   const timer = setTimeout(() => ctrl.abort(), Math.max(800, timeoutMs));
 
   try {
-    const reqHeaders: Record<string, string> = { Range: 'bytes=0-16383', ...headers };
+    // Não envie Range: vários servidores de TV recusam requisições parciais.
+    const reqHeaders = { ...headers };
+    const requestStart = Date.now();
     const resp = await fetch(url, {
       method: 'GET',
       headers: reqHeaders,
       signal: ctrl.signal,
     });
+    const responseMs = Math.max(1, Date.now() - requestStart);
     const contentType = resp.headers.get('content-type') || '';
     const finalUrl = resp.url || url;
     if (!resp.ok && resp.status !== 206) {
-      return { headText: '', contentType, finalUrl, status: resp.status };
+      return { headText: '', contentType, finalUrl, status: resp.status, responseMs };
     }
     // Se for stream contínuo grande sem m3u8, abortamos após ler o cabeçalho inicial
     const isHlsLikely =
@@ -276,103 +279,60 @@ async function fetchStreamProbe(
 
     if (!isHlsLikely) {
       ctrl.abort();
-      return { headText: 'BINARY_MEDIA_OK', contentType, finalUrl, status: resp.status };
+      return { headText: 'BINARY_MEDIA_OK', contentType, finalUrl, status: resp.status, responseMs };
     }
 
     const text = await resp.text();
-    return { headText: text.slice(0, 32768), contentType, finalUrl, status: resp.status };
+    return { headText: text.slice(0, 32768), contentType, finalUrl, status: resp.status, responseMs };
   } finally {
     clearTimeout(timer);
     parentSignal?.removeEventListener('abort', onParentAbort);
   }
 }
 
+// O teste HTTP não equivale a um ping de rede nem garante decodificação no player.
 export async function testSingleStream(
   channel: Channel,
   signal?: AbortSignal
 ): Promise<{ status: StreamStatus; latencyMs: number | null }> {
+  const unknown = { status: 'não testado' as const, latencyMs: null };
   if (!isSupportedStreamUrl(channel.url)) {
     return { status: 'inválido', latencyMs: null };
   }
-
-  const start = Date.now();
-  const deadline = start + TEST_TIMEOUT_MS + 5000;
-
   for (let attempt = 0; attempt < 2; attempt++) {
-    if (signal?.aborted) return { status: 'offline', latencyMs: null };
-    const rem = deadline - Date.now();
-    if (rem <= 600) return { status: 'offline', latencyMs: null };
-
+    if (signal?.aborted) return unknown;
     try {
-      const probe = await fetchStreamProbe(
-        channel.url,
-        channel.httpHeaders || {},
-        Math.min(TEST_TIMEOUT_MS, rem),
-        signal
-      );
-
-      if (probe.status === 429 || probe.status === 503) {
-        if (attempt === 0) {
-          await new Promise((r) => setTimeout(r, 900));
-          continue;
-        }
+      const probe = await fetchStreamProbe(channel.url, channel.httpHeaders || {}, TEST_TIMEOUT_MS, signal);
+      if (probe.status === 404 || probe.status === 410) {
+        // Confirma em uma segunda tentativa antes de declarar indisponível.
+        if (attempt === 0) continue;
         return { status: 'offline', latencyMs: null };
       }
+      // Bloqueios, limites e erros temporários não provam que o canal está offline.
+      if (probe.status < 200 || probe.status >= 300) continue;
+      if (looksLikeHtml(probe.headText, probe.contentType)) return unknown;
+      const isHls = probe.headText.trimStart().startsWith('#EXTM3U') ||
+        probe.contentType.toLowerCase().includes('mpegurl') || /\.m3u8(?:[?#]|$)/i.test(probe.finalUrl);
+      if (!isHls) return { status: 'online', latencyMs: probe.responseMs };
 
-      if (probe.status < 200 || (probe.status >= 300 && probe.status !== 206)) {
-        return { status: 'offline', latencyMs: null };
-      }
-
-      if (!isSupportedStreamUrl(probe.finalUrl)) {
-        return { status: 'inválido', latencyMs: null };
-      }
-
-      if (looksLikeHtml(probe.headText, probe.contentType)) {
-        return { status: 'offline', latencyMs: null };
-      }
-
-      const isHls =
-        probe.headText.trimStart().startsWith('#EXTM3U') ||
-        probe.contentType.toLowerCase().includes('mpegurl') ||
-        probe.finalUrl.toLowerCase().endsWith('.m3u8');
-
-      if (!isHls) {
-        return { status: 'online', latencyMs: Math.max(12, Date.now() - start) };
-      }
-
-      // Valida o 1º segmento / variante da playlist HLS (igual à v2 Python)
-      let segUrl = hlsFirstSegment(probe.headText, probe.finalUrl);
-      let depth = 0;
-      while (segUrl && depth < 3) {
-        const segRem = deadline - Date.now();
-        if (segRem <= 500) return { status: 'offline', latencyMs: null };
-        const segProbe = await fetchStreamProbe(
-          segUrl,
-          channel.httpHeaders || {},
-          Math.min(TEST_TIMEOUT_MS, segRem),
-          signal
-        );
-        if (segProbe.status < 200 || (segProbe.status >= 300 && segProbe.status !== 206)) {
-          return { status: 'offline', latencyMs: null };
+      let nextUrl = hlsFirstSegment(probe.headText, probe.finalUrl);
+      // Variantes/segmentos podem expirar ou exigir outro mecanismo de autenticação.
+      // Nesses casos o resultado é inconclusivo, não offline.
+      for (let depth = 0; nextUrl && depth < 3; depth++) {
+        const part = await fetchStreamProbe(nextUrl, channel.httpHeaders || {}, TEST_TIMEOUT_MS, signal);
+        if (part.status < 200 || part.status >= 300 || looksLikeHtml(part.headText, part.contentType)) return unknown;
+        if (!part.headText.trimStart().startsWith('#EXTM3U')) {
+          return { status: 'online', latencyMs: probe.responseMs };
         }
-        if (looksLikeHtml(segProbe.headText, segProbe.contentType)) {
-          return { status: 'offline', latencyMs: null };
-        }
-        if (segProbe.headText.trimStart().startsWith('#EXTM3U')) {
-          const nextUrl = hlsFirstSegment(segProbe.headText, segProbe.finalUrl);
-          if (!nextUrl || nextUrl === segUrl) return { status: 'offline', latencyMs: null };
-          segUrl = nextUrl;
-          depth += 1;
-          continue;
-        }
-        return { status: 'online', latencyMs: Math.max(15, Date.now() - start) };
+        nextUrl = hlsFirstSegment(part.headText, part.finalUrl);
       }
-      return { status: 'offline', latencyMs: null };
+      return unknown;
     } catch {
-      return { status: 'offline', latencyMs: null };
+      if (signal?.aborted) return unknown;
+      // Repete falhas transitórias uma vez, sem incluir o retry na latência.
     }
   }
-  return { status: 'offline', latencyMs: null };
+  return unknown;
 }
 
 // Pool paralelo com limite de 2 conexões simultâneas por host + suporte a Cancelar
@@ -599,7 +559,7 @@ export function buildM3uContent(channels: Channel[], includeEpg: boolean): strin
 export function buildCsvReport(channels: Channel[]): string {
   const csvSafe = (v: string) => (/^[=+@]/.test(v) ? `'${v}` : v).replace(/;/g, ',');
   const rows = [
-    ['Canal', 'Categoria', 'Status', 'Ping (ms)', 'Grupo original', 'Servidor', 'Fonte', 'tvg-id', 'Link'].join(';'),
+    ['Canal', 'Categoria', 'Status', 'Resposta HTTP (ms)', 'Grupo original', 'Servidor', 'Fonte', 'tvg-id', 'Link'].join(';'),
   ];
   for (const c of channels) {
     rows.push(
