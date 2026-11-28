@@ -8,6 +8,7 @@ import {
   FlatList,
   ScrollView,
   Modal,
+  Alert,
   Platform,
   Image,
   SafeAreaView,
@@ -55,6 +56,16 @@ function getInitials(name: string): string {
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<0 | 1 | 2 | 3>(0);
+
+  const [isHydrated, setIsHydrated] = useState(false);
+
+  // Serializa gravações e exclusões para uma gravação antiga não restaurar a lista.
+  const mainStorageQueue = useRef<Promise<void>>(Promise.resolve());
+  const persistMain = (operation: () => Promise<void>) => {
+    const next = mainStorageQueue.current.catch(() => {}).then(operation);
+    mainStorageQueue.current = next;
+    return next;
+  };
 
   // Base principal
   const [channels, setChannels] = useState<Channel[]>([]);
@@ -114,7 +125,7 @@ export default function App() {
     toastTimer.current = setTimeout(() => setToastMsg(null), 2800);
   };
 
-  // Carrega estado salvo no aparelho (ou baixa lista inicial se for 1º uso)
+  // Carrega apenas o estado salvo; buscas são iniciadas pelo usuário.
   useEffect(() => {
     (async () => {
       try {
@@ -140,35 +151,42 @@ export default function App() {
         if (rawCh) {
           const parsed: Channel[] = JSON.parse(rawCh);
           setChannels(parsed);
-          if (parsed.length > 0) setPlayingChannel(parsed[0]);
-        } else {
-          // Primeiro uso: baixa automaticamente as listas públicas habilitadas!
-          await handleUpdateSources(loadedSources, []);
+
         }
+        // Sem lista salva, permanece vazio até tocar em Buscar nova lista.
       } catch {
         // fallback silencioso
+      } finally {
+        setIsHydrated(true);
       }
     })();
   }, []);
 
   // Salva persistência automática
   useEffect(() => {
-    if (channels.length > 0) {
-      AsyncStorage.setItem(STORAGE_CHANNELS, JSON.stringify(channels)).catch(() => {});
+    if (isHydrated) {
+      persistMain(() => channels.length > 0
+        ? AsyncStorage.setItem(STORAGE_CHANNELS, JSON.stringify(channels))
+        : AsyncStorage.removeItem(STORAGE_CHANNELS)).catch(() => {});
     }
-  }, [channels]);
+  }, [channels, isHydrated]);
 
   useEffect(() => {
+    if (!isHydrated) return;
     AsyncStorage.setItem(STORAGE_FAVORITES, JSON.stringify(favorites)).catch(() => {});
-  }, [favorites]);
+  }, [favorites, isHydrated]);
 
   useEffect(() => {
-    AsyncStorage.setItem(STORAGE_SELECTED, JSON.stringify(Array.from(selectedUrls))).catch(() => {});
-  }, [selectedUrls]);
+    if (!isHydrated) return;
+    persistMain(() => selectedUrls.size > 0
+      ? AsyncStorage.setItem(STORAGE_SELECTED, JSON.stringify(Array.from(selectedUrls)))
+      : AsyncStorage.removeItem(STORAGE_SELECTED)).catch(() => {});
+  }, [selectedUrls, isHydrated]);
 
   useEffect(() => {
+    if (!isHydrated) return;
     AsyncStorage.setItem(STORAGE_SOURCES, JSON.stringify(enabledSources)).catch(() => {});
-  }, [enabledSources]);
+  }, [enabledSources, isHydrated]);
 
   // Atualiza fontes públicas (igual ao db_sync_source da v2)
   const handleUpdateSources = async (
@@ -223,15 +241,35 @@ export default function App() {
     );
 
     setChannels(finalChannels);
-    if (!playingChannel && finalChannels.length > 0) {
-      setPlayingChannel(finalChannels[0]);
-    }
     setIsUpdatingSources(false);
     showToast(
       okSources > 0
         ? `${finalChannels.length} canais sincronizados de ${okSources} fonte(s)!`
         : 'Falha ao baixar fontes (verifique a conexão).'
     );
+  };
+
+  const handleClearMainList = () => {
+    Alert.alert('Apagar lista principal?',
+      'Os canais baixados e as marcações serão apagados. Seus favoritos serão mantidos. A lista também será removida do armazenamento do aplicativo. Depois, toque em Buscar nova lista.',
+      [
+        { text: 'Cancelar', style: 'cancel' },
+        { text: 'Apagar lista', style: 'destructive', onPress: async () => {
+          mainTestAbort.current?.abort();
+          setChannels([]);
+          setSelectedUrls(new Set());
+          setPlayingChannel(null);
+          setSearchQuery('');
+          setActiveFilter('all');
+          setTestProgress({ done: 0, total: 0 });
+          try {
+            await persistMain(() => AsyncStorage.multiRemove([STORAGE_CHANNELS, STORAGE_SELECTED]));
+            showToast('Lista removida da memória e do armazenamento. Toque em Buscar nova lista.');
+          } catch {
+            Alert.alert('Falha ao apagar do armazenamento', 'A lista foi limpa da tela, mas não foi possível confirmar a exclusão no aparelho. Tente novamente antes de fechar o aplicativo.');
+          }
+        } },
+      ]);
   };
 
   // Canais visíveis na Aba 1
@@ -676,12 +714,12 @@ export default function App() {
           <Text style={{ fontSize: 16, color: isFav ? '#F59E0B' : '#4A4A5A' }}>★</Text>
         </TouchableOpacity>
 
-        {/* Status + Ping ms */}
+        {/* Tempo de resposta HTTP (não é ping de rede) */}
         <View style={styles.rightCol}>
           <View style={[styles.pingPill, badgeStyle]}>
             <Text style={[styles.pingTxt, { color: badgeTextColor }]}>
               {item.status === 'online' && item.latencyMs
-                ? `${item.latencyMs} ms`
+                ? `HTTP ${item.latencyMs} ms`
                 : item.status === 'não testado'
                 ? 'testar'
                 : item.status}
@@ -734,8 +772,32 @@ export default function App() {
               </TouchableOpacity>
             </View>
 
+            <TouchableOpacity
+              style={[styles.redBtn, { alignSelf: 'flex-start', marginBottom: 10 }]}
+              disabled={!isHydrated || isUpdatingSources || isTestingMain}
+              onPress={() => handleUpdateSources()}
+            >
+              <Text style={styles.redBtnTxt}>
+                {isUpdatingSources ? 'Buscando lista...' : '↻ Buscar nova lista'}
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[styles.miniActionBtn, { alignSelf: 'flex-end', marginBottom: 10 }]}
+              disabled={!isHydrated || isUpdatingSources || isTestingMain || channels.length === 0}
+              onPress={handleClearMainList}
+            >
+              <Text style={[styles.miniActionTxt, { color: '#EF4444' }]}>Apagar lista principal</Text>
+            </TouchableOpacity>
+
             {/* Player Ao Vivo */}
-            <LivePlayer channel={playingChannel} onNotify={showToast} />
+            <LivePlayer key={playingChannel?.url ?? 'empty'} channel={playingChannel} onNotify={showToast}
+              onPlaying={(url) => {
+                const markOnline = (c: Channel) => c.url === url ? { ...c, status: 'online' as const } : c;
+                setChannels((prev) => prev.map(markOnline));
+                setFavorites((prev) => prev.map(markOnline));
+                setPlayingChannel((prev) => prev ? markOnline(prev) : prev);
+              }} />
 
             {/* Busca */}
             <View style={styles.searchBox}>
