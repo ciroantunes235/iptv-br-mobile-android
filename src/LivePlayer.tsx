@@ -7,9 +7,11 @@ import { Channel } from './iptvCore';
 interface Props {
   channel: Channel | null;
   onNotify: (msg: string) => void;
+  onPlaying: (url: string) => void;
 }
 
-export function LivePlayer({ channel, onNotify }: Props) {
+export function LivePlayer({ channel, onNotify, onPlaying }: Props) {
+  const reportedPlaying = useRef(false);
   const videoRef = useRef<Video>(null);
   const [hasError, setHasError] = useState(false);
   const [isPlaying, setIsPlaying] = useState(true);
@@ -66,12 +68,18 @@ export function LivePlayer({ channel, onNotify }: Props) {
             resizeMode={ResizeMode.CONTAIN}
             shouldPlay={isPlaying}
             useNativeControls
+            onPlaybackStatusUpdate={(status) => {
+              if (status.isLoaded && status.isPlaying && !reportedPlaying.current) {
+                reportedPlaying.current = true;
+                onPlaying(channel.url);
+              }
+            }}
             onError={() => setHasError(true)}
             onLoad={() => setHasError(false)}
           />
         ) : (
           <View style={styles.errorOverlay}>
-            <Text style={styles.errorTitle}>Stream protegido ou requer VLC externo</Text>
+            <Text style={styles.errorTitle}>Não foi possível reproduzir este stream</Text>
             <Text style={styles.errorSub} numberOfLines={1}>
               {channel.name}
             </Text>
@@ -112,7 +120,7 @@ export function LivePlayer({ channel, onNotify }: Props) {
             ]}
           >
             {channel.status === 'online' && channel.latencyMs
-              ? `● ${channel.latencyMs} ms`
+              ? `● Resposta HTTP: ${channel.latencyMs} ms`
               : `● ${channel.status}`}
           </Text>
         </View>
