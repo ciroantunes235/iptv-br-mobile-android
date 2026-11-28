@@ -59,6 +59,14 @@ export default function App() {
 
   const [isHydrated, setIsHydrated] = useState(false);
 
+  // Serializa gravações e exclusões para uma gravação antiga não restaurar a lista.
+  const mainStorageQueue = useRef<Promise<void>>(Promise.resolve());
+  const persistMain = (operation: () => Promise<void>) => {
+    const next = mainStorageQueue.current.catch(() => {}).then(operation);
+    mainStorageQueue.current = next;
+    return next;
+  };
+
   // Base principal
   const [channels, setChannels] = useState<Channel[]>([]);
   const [selectedUrls, setSelectedUrls] = useState<Set<string>>(new Set());
@@ -117,7 +125,7 @@ export default function App() {
     toastTimer.current = setTimeout(() => setToastMsg(null), 2800);
   };
 
-  // Carrega estado salvo no aparelho (ou baixa lista inicial se for 1º uso)
+  // Carrega apenas o estado salvo; buscas são iniciadas pelo usuário.
   useEffect(() => {
     (async () => {
       try {
@@ -144,10 +152,8 @@ export default function App() {
           const parsed: Channel[] = JSON.parse(rawCh);
           setChannels(parsed);
 
-        } else {
-          // Primeiro uso: baixa automaticamente as listas públicas habilitadas!
-          await handleUpdateSources(loadedSources, []);
         }
+        // Sem lista salva, permanece vazio até tocar em Buscar nova lista.
       } catch {
         // fallback silencioso
       } finally {
@@ -159,7 +165,9 @@ export default function App() {
   // Salva persistência automática
   useEffect(() => {
     if (isHydrated) {
-      AsyncStorage.setItem(STORAGE_CHANNELS, JSON.stringify(channels)).catch(() => {});
+      persistMain(() => channels.length > 0
+        ? AsyncStorage.setItem(STORAGE_CHANNELS, JSON.stringify(channels))
+        : AsyncStorage.removeItem(STORAGE_CHANNELS)).catch(() => {});
     }
   }, [channels, isHydrated]);
 
@@ -170,7 +178,9 @@ export default function App() {
 
   useEffect(() => {
     if (!isHydrated) return;
-    AsyncStorage.setItem(STORAGE_SELECTED, JSON.stringify(Array.from(selectedUrls))).catch(() => {});
+    persistMain(() => selectedUrls.size > 0
+      ? AsyncStorage.setItem(STORAGE_SELECTED, JSON.stringify(Array.from(selectedUrls)))
+      : AsyncStorage.removeItem(STORAGE_SELECTED)).catch(() => {});
   }, [selectedUrls, isHydrated]);
 
   useEffect(() => {
@@ -241,10 +251,10 @@ export default function App() {
 
   const handleClearMainList = () => {
     Alert.alert('Apagar lista principal?',
-      'Os canais baixados e as marcações serão apagados. Seus favoritos serão mantidos. Depois, toque em Atualizar fontes para buscar uma nova lista.',
+      'Os canais baixados e as marcações serão apagados. Seus favoritos serão mantidos. A lista também será removida do armazenamento do aplicativo. Depois, toque em Buscar nova lista.',
       [
         { text: 'Cancelar', style: 'cancel' },
-        { text: 'Apagar lista', style: 'destructive', onPress: () => {
+        { text: 'Apagar lista', style: 'destructive', onPress: async () => {
           mainTestAbort.current?.abort();
           setChannels([]);
           setSelectedUrls(new Set());
@@ -252,7 +262,12 @@ export default function App() {
           setSearchQuery('');
           setActiveFilter('all');
           setTestProgress({ done: 0, total: 0 });
-          showToast('Lista apagada. Atualize as fontes para uma nova busca.');
+          try {
+            await persistMain(() => AsyncStorage.multiRemove([STORAGE_CHANNELS, STORAGE_SELECTED]));
+            showToast('Lista removida da memória e do armazenamento. Toque em Buscar nova lista.');
+          } catch {
+            Alert.alert('Falha ao apagar do armazenamento', 'A lista foi limpa da tela, mas não foi possível confirmar a exclusão no aparelho. Tente novamente antes de fechar o aplicativo.');
+          }
         } },
       ]);
   };
@@ -756,6 +771,16 @@ export default function App() {
                 </Text>
               </TouchableOpacity>
             </View>
+
+            <TouchableOpacity
+              style={[styles.redBtn, { alignSelf: 'flex-start', marginBottom: 10 }]}
+              disabled={!isHydrated || isUpdatingSources || isTestingMain}
+              onPress={() => handleUpdateSources()}
+            >
+              <Text style={styles.redBtnTxt}>
+                {isUpdatingSources ? 'Buscando lista...' : '↻ Buscar nova lista'}
+              </Text>
+            </TouchableOpacity>
 
             <TouchableOpacity
               style={[styles.miniActionBtn, { alignSelf: 'flex-end', marginBottom: 10 }]}
